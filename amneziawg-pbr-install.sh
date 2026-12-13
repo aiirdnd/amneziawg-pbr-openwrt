@@ -14,7 +14,6 @@ info() { printf '\033[32;1m%s\033[0m\n' "$1"; }
 [ "$(id -u)" -eq 0 ] || fail "запустите скрипт от root"
 command -v ubus >/dev/null 2>&1 || fail "это не OpenWrt: команда ubus не найдена"
 command -v uci >/dev/null 2>&1 || fail "команда uci не найдена"
-command -v wget >/dev/null 2>&1 || fail "не найдена команда wget"
 command -v jsonfilter >/dev/null 2>&1 || fail "не найдена команда jsonfilter"
 
 if command -v apk >/dev/null 2>&1; then
@@ -43,6 +42,13 @@ install_pkg() {
     fi
 }
 
+ensure_curl() {
+    if ! pkg_installed curl; then
+        install_pkg curl || fail "не удалось установить curl"
+    fi
+    command -v curl >/dev/null 2>&1 || fail "команда curl не найдена после установки"
+}
+
 update_repositories() {
     info "Обновление списков пакетов..."
     if [ "$PKG_MANAGER" = apk ]; then
@@ -67,6 +73,27 @@ get_pkgarch() {
     fi
 }
 
+download_url() {
+    download_path=$1
+    download_source=$2
+    rm -f "$download_path"
+
+    if command -v curl >/dev/null 2>&1 && \
+       curl -fLsS --connect-timeout 5 --max-time 60 "$download_source" -o "$download_path" && \
+       [ -s "$download_path" ]; then
+        return 0
+    fi
+    rm -f "$download_path"
+
+    if command -v wget >/dev/null 2>&1 && \
+       wget -T 10 -q -O "$download_path" "$download_source" && \
+       [ -s "$download_path" ]; then
+        return 0
+    fi
+    rm -f "$download_path"
+    return 1
+}
+
 download_package() {
     package_name=$1
     postfix=$2
@@ -74,19 +101,17 @@ download_package() {
     base_url=$4
 
     candidate="${package_name}${postfix}.${PKG_EXT}"
-    if wget -q -O "$output_dir/$candidate" "${base_url}${candidate}" && [ -s "$output_dir/$candidate" ]; then
+    if download_url "$output_dir/$candidate" "${base_url}${candidate}"; then
         printf '%s\n' "$candidate"
         return 0
     fi
-    rm -f "$output_dir/$candidate"
 
     if [ "$PKG_EXT" = apk ]; then fallback_ext=ipk; else fallback_ext=apk; fi
     candidate="${package_name}${postfix}.${fallback_ext}"
-    if wget -q -O "$output_dir/$candidate" "${base_url}${candidate}" && [ -s "$output_dir/$candidate" ]; then
+    if download_url "$output_dir/$candidate" "${base_url}${candidate}"; then
         printf '%s\n' "$candidate"
         return 0
     fi
-    rm -f "$output_dir/$candidate"
     return 1
 }
 
@@ -326,9 +351,7 @@ configure_awg_interface() {
 
 configure_domain_pbr() {
     info "Настройка маршрутизации доменов"
-    if ! pkg_installed curl; then
-        install_pkg curl || fail "не удалось установить curl"
-    fi
+    ensure_curl
     if ! pkg_installed dnsmasq-full; then
         if [ "$PKG_MANAGER" = apk ]; then
             install_pkg dnsmasq-full || fail "не удалось установить dnsmasq-full"
@@ -431,6 +454,7 @@ EOF
 }
 
 update_repositories
+ensure_curl
 install_awg_packages
 configure_awg_interface
 configure_domain_pbr

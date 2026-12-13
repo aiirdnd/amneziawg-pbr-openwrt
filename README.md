@@ -8,7 +8,7 @@
 
 ## Требования
 
-- OpenWrt с командами `ubus`, `uci`, `jsonfilter`, `wget` и firewall4 (`fw4`/nftables); доменный список использует формат `nftset`.
+- OpenWrt с командами `ubus`, `uci`, `jsonfilter` и firewall4 (`fw4`/nftables); доменный список использует формат `nftset`. Для пакетов установщик использует `curl` (устанавливает его при необходимости), затем пробует `wget` как резервный вариант.
 - Доступ к роутеру с правами `root` и интерактивным терминалом.
 - Подключение роутера к интернету: нужны репозитории OpenWrt, GitHub Releases и `raw.githubusercontent.com`.
 - Пакеты AmneziaWG для версии OpenWrt и архитектуры устройства должны быть опубликованы в [awg-openwrt Releases](https://github.com/Slava-Shchipunov/awg-openwrt/releases).
