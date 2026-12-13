@@ -41,7 +41,7 @@ chmod +x /tmp/amneziawg-pbr-install.sh
 
 ```sh
 wget -O /tmp/amneziawg-pbr-install.sh \
-  https://raw.githubusercontent.com/aiirdnd/<REPOSITORY>/main/amneziawg-pbr-install.sh
+  https://raw.githubusercontent.com/aiirdnd/amneziawg-pbr-openwrt/<BRANCH>/amneziawg-pbr-install.sh
 sh /tmp/amneziawg-pbr-install.sh
 ```
 
