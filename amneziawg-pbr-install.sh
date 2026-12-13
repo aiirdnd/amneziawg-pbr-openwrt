@@ -453,17 +453,227 @@ EOF
     fi
 }
 
+configure_asn_pbr() {
+    info "Настройка маршрутизации префиксов ASN через VPN"
+    mkdir -p /etc/vpn-pbr || fail "не удалось создать /etc/vpn-pbr"
+    if [ ! -f /etc/vpn-pbr/asns.conf ]; then
+        cat > /etc/vpn-pbr/asns.conf <<'EOF'
+# Один номер ASN на строку. Префиксы обновляются из RIPEstat.
+# Telegram
+62041
+59930
+# Meta (включая WhatsApp и другие сервисы Meta)
+32934
+# Apple (включая iMessage, FaceTime и другие сервисы Apple)
+714
+6185
+EOF
+        chmod 600 /etc/vpn-pbr/asns.conf || fail "не удалось защитить список ASN"
+    fi
+
+    uci set firewall.vpn_asn_set=ipset
+    uci set firewall.vpn_asn_set.name=vpn_asn
+    uci set firewall.vpn_asn_set.match=dst_net
+    uci set firewall.vpn_asn_set.family=ipv4
+    uci set firewall.vpn_asn_rule=rule
+    uci set firewall.vpn_asn_rule.name=mark_asn_destinations
+    uci set firewall.vpn_asn_rule.src=lan
+    uci set firewall.vpn_asn_rule.dest='*'
+    uci set firewall.vpn_asn_rule.proto=all
+    uci set firewall.vpn_asn_rule.ipset=vpn_asn
+    uci set firewall.vpn_asn_rule.set_mark=0x1
+    uci set firewall.vpn_asn_rule.target=MARK
+    uci set firewall.vpn_asn_rule.family=ipv4
+    uci commit firewall || fail "не удалось сохранить правило маркировки ASN"
+
+    cat > /usr/sbin/update-vpn-asns <<'ASN_EOF'
+#!/bin/sh
+set -eu
+
+ASN_CONFIG=${ASN_CONFIG:-/etc/vpn-pbr/asns.conf}
+LOCK_DIR=/tmp/update-vpn-asns.lock
+MAX_PREFIXES=20000
+DRY_RUN=0
+case "${1:-}" in
+    '') ;;
+    --dry-run) DRY_RUN=1 ;;
+    *) echo 'Использование: update-vpn-asns [--dry-run]' >&2; exit 2 ;;
+esac
+
+for tool in curl jsonfilter awk sort nft; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "Не найдена команда: $tool" >&2; exit 1; }
+done
+[ "$(id -u)" -eq 0 ] || { echo 'Запустите update-vpn-asns от root' >&2; exit 1; }
+[ -r "$ASN_CONFIG" ] || { echo "Не читается список ASN: $ASN_CONFIG" >&2; exit 1; }
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo 'Обновление ASN уже выполняется; пропускаю запуск.'
+    exit 0
+fi
+TMP_DIR="/tmp/update-vpn-asns.$$"
+mkdir "$TMP_DIR" || { rmdir "$LOCK_DIR"; exit 1; }
+cleanup() {
+    rm -rf "$TMP_DIR"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT HUP INT TERM
+
+awk '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+        value = $1
+        sub(/^AS/, "", value)
+        if (value !~ /^[0-9]+$/) {
+            print "Некорректный ASN в конфигурации: " $1 > "/dev/stderr"
+            exit 1
+        }
+        value += 0
+        if (value < 1 || value > 4294967295) {
+            print "Некорректный ASN в конфигурации: " $1 > "/dev/stderr"
+            exit 1
+        }
+        print value
+    }
+' "$ASN_CONFIG" > "$TMP_DIR/asns.unsorted" || exit 1
+sort -u "$TMP_DIR/asns.unsorted" > "$TMP_DIR/asns"
+[ -s "$TMP_DIR/asns" ] || { echo 'Список ASN пуст' >&2; exit 1; }
+
+: > "$TMP_DIR/prefixes"
+while IFS= read -r asn; do
+    json_file="$TMP_DIR/AS${asn}.json"
+    raw_file="$TMP_DIR/AS${asn}.prefixes"
+    valid_file="$TMP_DIR/AS${asn}.ipv4"
+    url="https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS${asn}"
+    echo "Загружаю анонсированные префиксы AS${asn}..."
+    if ! curl -fLsS --connect-timeout 5 --max-time 25 --retry 2 --retry-delay 2 "$url" -o "$json_file"; then
+        echo "Ошибка получения данных для AS${asn}; прежний набор не изменён." >&2
+        exit 1
+    fi
+    if ! jsonfilter -i "$json_file" -e '@.data.prefixes[*].prefix' > "$raw_file" || [ ! -s "$raw_file" ]; then
+        echo "RIPEstat не вернул префиксы для AS${asn}; прежний набор не изменён." >&2
+        exit 1
+    fi
+    awk -F'[./]' '
+        function ipnum(a, b, c, d) { return (((a * 256 + b) * 256 + c) * 256 + d) }
+        function ipstr(s, p, n) { n = split(s, p, "."); if (n != 4) return -1; return ipnum(p[1], p[2], p[3], p[4]) }
+        function add_reserved(cidr, p, fields, n, bits, first) {
+            n = split(cidr, fields, "/")
+            bits = fields[2] + 0
+            first = ipstr(fields[1])
+            reserved_start[++reserved_count] = first
+            reserved_end[reserved_count] = first + cidr_block_size[bits] - 1
+        }
+        function overlaps_reserved(first, last, i) {
+            for (i = 1; i <= reserved_count; i++)
+                if (first <= reserved_end[i] && last >= reserved_start[i]) return 1
+            return 0
+        }
+        BEGIN {
+            cidr_block_size[32] = 1
+            for (bits = 31; bits >= 8; bits--) cidr_block_size[bits] = cidr_block_size[bits + 1] * 2
+            add_reserved("0.0.0.0/8")
+            add_reserved("10.0.0.0/8")
+            add_reserved("100.64.0.0/10")
+            add_reserved("127.0.0.0/8")
+            add_reserved("169.254.0.0/16")
+            add_reserved("172.16.0.0/12")
+            add_reserved("192.0.0.0/24")
+            add_reserved("192.0.2.0/24")
+            add_reserved("192.88.99.0/24")
+            add_reserved("192.168.0.0/16")
+            add_reserved("198.18.0.0/15")
+            add_reserved("198.51.100.0/24")
+            add_reserved("203.0.113.0/24")
+            add_reserved("224.0.0.0/4")
+            add_reserved("240.0.0.0/4")
+        }
+        {
+            if (index($0, ":") || NF != 5) next
+            valid = 1
+            for (i = 1; i <= 4; i++)
+                if ($i !~ /^[0-9]+$/ || $i > 255) valid = 0
+            if ($5 !~ /^[0-9]+$/ || $5 < 8 || $5 > 32) valid = 0
+            if (!valid) next
+            block_size = cidr_block_size[$5]
+            first = int(ipnum($1, $2, $3, $4) / block_size) * block_size
+            last = first + block_size - 1
+            if (overlaps_reserved(first, last)) next
+            print $0
+        }
+    ' "$raw_file" > "$valid_file" || exit 1
+    if [ ! -s "$valid_file" ]; then
+        echo "Для AS${asn} не осталось допустимых IPv4-префиксов; прежний набор не изменён." >&2
+        exit 1
+    fi
+    cat "$valid_file" >> "$TMP_DIR/prefixes"
+done < "$TMP_DIR/asns"
+
+sort -u "$TMP_DIR/prefixes" > "$TMP_DIR/prefixes.sorted"
+prefix_count=$(awk 'END {print NR+0}' "$TMP_DIR/prefixes.sorted")
+[ "$prefix_count" -gt 0 ] || { echo 'Не получено ни одного IPv4-префикса; набор не изменён.' >&2; exit 1; }
+[ "$prefix_count" -le "$MAX_PREFIXES" ] || { echo "Слишком много префиксов ($prefix_count); набор не изменён." >&2; exit 1; }
+asn_count=$(awk 'END {print NR+0}' "$TMP_DIR/asns")
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "Проверка завершена: $prefix_count IPv4-префиксов из $asn_count ASN; nft-набор не менялся."
+    exit 0
+fi
+
+nft list set inet fw4 vpn_asn >/dev/null 2>&1 || { echo 'Набор inet fw4 vpn_asn не найден; сначала примените конфигурацию firewall.' >&2; exit 1; }
+{
+    echo 'flush set inet fw4 vpn_asn'
+    printf 'add element inet fw4 vpn_asn { '
+    awk 'BEGIN { separator = "" } { printf "%s%s", separator, $0; separator = ", " } END { print " }" }' "$TMP_DIR/prefixes.sorted"
+} > "$TMP_DIR/update.nft"
+nft -c -f "$TMP_DIR/update.nft" >/dev/null
+nft -f "$TMP_DIR/update.nft"
+echo "Обновлён набор vpn_asn: $prefix_count IPv4-префиксов из $asn_count ASN."
+ASN_EOF
+    chmod 755 /usr/sbin/update-vpn-asns || fail "не удалось установить права updater"
+
+    cat > /etc/init.d/update-vpn-asns <<'EOF'
+#!/bin/sh /etc/rc.common
+START=99
+
+start() {
+    /usr/sbin/update-vpn-asns
+}
+EOF
+    chmod 755 /etc/init.d/update-vpn-asns || fail "не удалось установить права службы ASN"
+    /etc/init.d/update-vpn-asns enable || fail "не удалось включить службу ASN при загрузке"
+    if ! crontab -l 2>/dev/null | grep -qF '/etc/init.d/update-vpn-asns start'; then
+        (crontab -l 2>/dev/null; echo '15 */8 * * * /etc/init.d/update-vpn-asns start') | crontab - || fail "не удалось настроить cron обновления ASN"
+    fi
+}
+
+if [ "${1:-}" = "--asn-only" ]; then
+    [ "$#" -eq 1 ] || fail "режим --asn-only не принимает другие параметры"
+    [ "$(uci -q get network.pbr_vpn_domains.lookup 2>/dev/null || true)" = vpn ] || \
+        fail "сначала настройте PBR-таблицу vpn; AWG-конфигурация не изменялась"
+    configure_asn_pbr
+    /etc/init.d/firewall restart || fail "не удалось перезапустить firewall"
+    if ! /etc/init.d/update-vpn-asns start; then
+        echo "Предупреждение: ASN-префиксы пока не обновлены; cron повторит попытку позже."
+    fi
+    printf '\n\033[32;1mМаршрутизация пяти ASN настроена; интерфейс AWG не перенастраивался.\033[0m\n'
+    exit 0
+fi
+
 update_repositories
 ensure_curl
 install_awg_packages
 configure_awg_interface
 configure_domain_pbr
+configure_asn_pbr
 
 info "Перезапуск dnsmasq, firewall и сети..."
 /etc/init.d/dnsmasq restart || fail "не удалось перезапустить dnsmasq"
 /etc/init.d/firewall restart || fail "не удалось перезапустить firewall"
 /etc/init.d/network restart || fail "не удалось перезапустить сеть"
 /etc/init.d/getdomains start || fail "не удалось загрузить/применить список доменов"
+if ! /etc/init.d/update-vpn-asns start; then
+    echo "Предупреждение: ASN-префиксы пока не обновлены; служба повторит попытку позже."
+fi
 
-printf '\n\033[32;1mГотово: доменный список маршрутизируется через AmneziaWG (awg1).\033[0m\n'
-printf '\033[33;1mНастроен IPv4 PBR. IPv6-трафик доменов этим правилом не маркируется.\033[0m\n'
+printf '\n\033[32;1mГотово: доменные списки и выбранные ASN маршрутизируются через AmneziaWG (awg1).\033[0m\n'
+printf '\033[33;1mНастроен IPv4 PBR. IPv6-трафик этим правилом не маркируется.\033[0m\n'
