@@ -113,7 +113,12 @@ install_awg_packages() {
     [ -n "$VERSION" ] && [ -n "$TARGET" ] && [ -n "$SUBTARGET" ] && [ -n "$PKGARCH" ] || \
         fail "не удалось определить версию OpenWrt, target, subtarget или архитектуру"
 
-    PKGPOSTFIX="_v${VERSION}_${PKGARCH}_${TARGET}_${SUBTARGET}"
+    if [ "$TARGET" = x86 ] && [ "$SUBTARGET" = 64 ]; then
+        # The release assets use x86_64 as one target suffix, not x86_64_64.
+        PKGPOSTFIX="_v${VERSION}_${PKGARCH}_x86_64"
+    else
+        PKGPOSTFIX="_v${VERSION}_${PKGARCH}_${TARGET}_${SUBTARGET}"
+    fi
     RELEASE_URL="https://github.com/Slava-Shchipunov/awg-openwrt/releases/download/v${VERSION}/"
     MAJOR_VERSION=$(printf '%s\n' "$VERSION" | awk -F. '{print $1+0}')
     MINOR_VERSION=$(printf '%s\n' "$VERSION" | awk -F. '{print $2+0}')
@@ -396,10 +401,20 @@ DOMAIN_URL='$DOMAIN_URL'
 
 start() {
     mkdir -p /tmp/dnsmasq.d || return 1
-    if ! curl -fLsS --connect-timeout 5 --max-time 60 "\$DOMAIN_URL" -o /tmp/dnsmasq.d/domains.lst; then
-        echo "Не удалось загрузить список доменов: \$DOMAIN_URL"
-        return 1
-    fi
+    attempt=1
+    while [ "\$attempt" -le 5 ]; do
+        if curl -fLsS --connect-timeout 5 --max-time 20 "\$DOMAIN_URL" -o /tmp/dnsmasq.d/domains.lst && [ -s /tmp/dnsmasq.d/domains.lst ]; then
+            break
+        fi
+        rm -f /tmp/dnsmasq.d/domains.lst
+        if [ "\$attempt" -eq 5 ]; then
+            echo "Не удалось загрузить список доменов: \$DOMAIN_URL"
+            return 1
+        fi
+        echo 'Сеть ещё не готова; повторная загрузка списка через 5 секунд...'
+        sleep 5
+        attempt=\$((attempt + 1))
+    done
     if dnsmasq --conf-file=/tmp/dnsmasq.d/domains.lst --test 2>&1 | grep -q 'syntax check OK'; then
         /etc/init.d/dnsmasq restart
     else
