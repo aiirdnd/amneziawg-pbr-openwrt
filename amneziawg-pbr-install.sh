@@ -1,5 +1,5 @@
 #!/bin/sh
-# Standalone OpenWrt installer: AmneziaWG + domain-based policy routing.
+# Standalone OpenWrt installer: AmneziaWG + domain/ASN policy routing.
 # Packages are downloaded from Slava-Shchipunov/awg-openwrt releases.
 
 set -u
@@ -349,6 +349,54 @@ configure_awg_interface() {
     fi
 }
 
+ensure_manual_domain_support() {
+    section_dump=$(uci -q show dhcp.vpn_pbr_custom_domains 2>/dev/null || true)
+    if [ -z "$section_dump" ]; then
+        uci set dhcp.vpn_pbr_custom_domains=ipset || fail "не удалось создать секцию пользовательских доменов"
+        section_dump=$(uci -q show dhcp.vpn_pbr_custom_domains 2>/dev/null || true)
+    elif ! printf '%s\n' "$section_dump" | grep -q '=ipset$'; then
+        fail "dhcp.vpn_pbr_custom_domains уже существует, но не является секцией ipset"
+    fi
+    if ! printf '%s\n' "$section_dump" | grep -Fqx "dhcp.vpn_pbr_custom_domains.name='vpn_domains'"; then
+        uci add_list dhcp.vpn_pbr_custom_domains.name='vpn_domains' || fail "не удалось связать пользовательские домены с vpn_domains"
+    fi
+    uci commit dhcp || fail "не удалось сохранить настройки пользовательских доменов"
+}
+
+add_manual_domain() {
+    domain=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    domain=${domain%.}
+    [ -n "$domain" ] && [ "${#domain}" -le 253 ] || fail "укажите корректное доменное имя"
+    printf '%s\n' "$domain" | awk '
+        BEGIN { FS = "." }
+        {
+            if (NF < 2) exit 1
+            for (i = 1; i <= NF; i++) {
+                label = $i
+                if (length(label) < 1 || length(label) > 63) exit 1
+                if (length(label) == 1) {
+                    if (label !~ /^[a-z0-9]$/) exit 1
+                } else if (label !~ /^[a-z0-9][a-z0-9-]*[a-z0-9]$/) exit 1
+            }
+        }
+    ' || fail "некорректное доменное имя: $domain"
+
+    ensure_manual_domain_support
+    if ! uci -q show dhcp.vpn_pbr_custom_domains | grep -Fqx "dhcp.vpn_pbr_custom_domains.domain='$domain'"; then
+        uci add_list "dhcp.vpn_pbr_custom_domains.domain=$domain" || fail "не удалось добавить домен"
+        uci commit dhcp || fail "не удалось сохранить домен"
+    fi
+    /etc/init.d/dnsmasq restart || fail "не удалось перезапустить dnsmasq"
+    printf 'Добавлен домен %s и его поддомены в vpn_domains.\n' "$domain"
+}
+
+check_domain_pbr_ready() {
+    [ "$(uci -q get network.pbr_vpn_domains.lookup 2>/dev/null || true)" = vpn ] || \
+        fail "сначала настройте доменную PBR-маршрутизацию основным установщиком"
+    [ "$(uci -q get firewall.pbr_vpn_domains_set.name 2>/dev/null || true)" = vpn_domains ] || \
+        fail "firewall-набор vpn_domains не настроен"
+}
+
 configure_domain_pbr() {
     info "Настройка маршрутизации доменов"
     ensure_curl
@@ -403,6 +451,7 @@ EOF
     mkdir -p /tmp/dnsmasq.d || fail "не удалось создать /tmp/dnsmasq.d"
     uci set 'dhcp.@dnsmasq[0].confdir=/tmp/dnsmasq.d' || fail "не удалось настроить dnsmasq confdir"
     uci commit dhcp || fail "не удалось сохранить настройки dnsmasq"
+    ensure_manual_domain_support
 
     printf '\nВыберите список доменов:\n'
     printf '1) Россия: вы находитесь в России\n2) Россия: вы находитесь за пределами России\n3) Украина\n'
@@ -645,6 +694,22 @@ EOF
         (crontab -l 2>/dev/null; echo '15 */8 * * * /etc/init.d/update-vpn-asns start') | crontab - || fail "не удалось настроить cron обновления ASN"
     fi
 }
+
+if [ "${1:-}" = "--domain-support-only" ]; then
+    [ "$#" -eq 1 ] || fail "режим --domain-support-only не принимает другие параметры"
+    check_domain_pbr_ready
+    ensure_manual_domain_support
+    /etc/init.d/dnsmasq restart || fail "не удалось перезапустить dnsmasq"
+    printf '\n\033[32;1mПоддержка постоянных пользовательских доменов настроена.\033[0m\n'
+    exit 0
+fi
+
+if [ "${1:-}" = "--add-domain" ]; then
+    [ "$#" -eq 2 ] || fail "использование: $0 --add-domain example.com"
+    check_domain_pbr_ready
+    add_manual_domain "$2"
+    exit 0
+fi
 
 if [ "${1:-}" = "--asn-only" ]; then
     [ "$#" -eq 1 ] || fail "режим --asn-only не принимает другие параметры"
